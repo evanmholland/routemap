@@ -1,0 +1,172 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DurationSource {
+  sourced
+  estimated
+  unknown
+}
+
+enum RouteType {
+  nonstop
+  inferred
+  unknown
+}
+
+enum ScopeType {
+  country
+  state
+  region
+  airport_set
+  refresh
+  nationwide
+  major_international
+  airport
+}
+
+enum ImportJobStatus {
+  queued
+  running
+  completed
+  failed
+}
+
+enum SourceEntityType {
+  airport
+  airline
+  route
+}
+
+model Airport {
+  id                    String        @id @default(cuid())
+  iata                  String?       @db.VarChar(3)
+  icao                  String?       @db.VarChar(4)
+  faaLid                String?       @map("faa_lid") @db.VarChar(5)
+  name                  String
+  normalizedName        String        @map("normalized_name")
+  city                  String?
+  normalizedCity        String?       @map("normalized_city")
+  stateOrRegion         String?       @map("state_or_region")
+  country               String
+  countryCode           String        @map("country_code") @db.VarChar(2)
+  latitude              Float
+  longitude             Float
+  timezone              String?
+  airportType           String?       @map("airport_type")
+  isMajorInternational  Boolean       @default(false) @map("is_major_international")
+  isActive              Boolean       @default(true) @map("is_active")
+  dedupeFingerprint     String?       @map("dedupe_fingerprint")
+  sourceMetadata        Json?         @map("source_metadata")
+  sourceUpdatedAt       DateTime?     @map("source_updated_at")
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+  outgoingRoutes        Route[]       @relation("origin_airport")
+  incomingRoutes        Route[]       @relation("destination_airport")
+
+  @@unique([iata])
+  @@unique([icao])
+  @@unique([faaLid])
+  @@index([name])
+  @@index([city])
+  @@index([countryCode, stateOrRegion])
+  @@index([normalizedName, normalizedCity, countryCode])
+  @@index([latitude, longitude])
+  @@map("airports")
+}
+
+model Airline {
+  id              String      @id @default(cuid())
+  iata            String?     @db.VarChar(3)
+  icao            String?     @db.VarChar(4)
+  name            String
+  normalizedName  String      @map("normalized_name")
+  country         String?
+  isActive        Boolean     @default(true) @map("is_active")
+  sourceMetadata  Json?       @map("source_metadata")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  updatedAt       DateTime    @updatedAt @map("updated_at")
+  routes          Route[]
+
+  @@unique([iata])
+  @@unique([icao])
+  @@index([normalizedName])
+  @@index([country])
+  @@map("airlines")
+}
+
+model Route {
+  id                    String         @id @default(cuid())
+  originAirportId       String         @map("origin_airport_id")
+  destinationAirportId  String         @map("destination_airport_id")
+  airlineId             String?        @map("airline_id")
+  dedupeKey             String         @unique @map("dedupe_key")
+  durationMinutes       Int?           @map("duration_minutes")
+  durationText          String?        @map("duration_text")
+  durationSource        DurationSource @default(unknown) @map("duration_source")
+  distanceKm            Float?         @map("distance_km")
+  routeType             RouteType      @default(unknown) @map("route_type")
+  isActive              Boolean        @default(true) @map("is_active")
+  sourceMetadata        Json?          @map("source_metadata")
+  lastSeenAt            DateTime       @default(now()) @map("last_seen_at")
+  createdAt             DateTime       @default(now()) @map("created_at")
+  updatedAt             DateTime       @updatedAt @map("updated_at")
+
+  originAirport         Airport        @relation("origin_airport", fields: [originAirportId], references: [id], onDelete: Cascade)
+  destinationAirport    Airport        @relation("destination_airport", fields: [destinationAirportId], references: [id], onDelete: Cascade)
+  airline               Airline?       @relation(fields: [airlineId], references: [id], onDelete: SetNull)
+
+  @@index([originAirportId, airlineId])
+  @@index([destinationAirportId, airlineId])
+  @@index([originAirportId, destinationAirportId])
+  @@index([lastSeenAt])
+  @@map("routes")
+}
+
+model ImportJob {
+  id              String         @id @default(cuid())
+  scopeType       ScopeType      @map("scope_type")
+  scopeValue      String         @map("scope_value")
+  status          ImportJobStatus
+  commandText     String?        @map("command_text")
+  sourceAdapters  Json?          @map("source_adapters")
+  payload         Json?
+  insertedCount   Int            @default(0) @map("inserted_count")
+  updatedCount    Int            @default(0) @map("updated_count")
+  skippedCount    Int            @default(0) @map("skipped_count")
+  failedCount     Int            @default(0) @map("failed_count")
+  startedAt       DateTime?      @map("started_at")
+  completedAt     DateTime?      @map("completed_at")
+  logs            Json?
+  errorSummary    String?        @map("error_summary")
+  createdAt       DateTime       @default(now()) @map("created_at")
+  updatedAt       DateTime       @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@index([scopeType, scopeValue])
+  @@map("import_jobs")
+}
+
+model SourceRecord {
+  id              String           @id @default(cuid())
+  entityType      SourceEntityType @map("entity_type")
+  entityId        String           @map("entity_id")
+  sourceName      String           @map("source_name")
+  sourceKey       String?          @map("source_key")
+  sourceUrl       String?          @map("source_url")
+  rawExternalId   String?          @map("raw_external_id")
+  checksum        String?
+  provenanceKey   String           @unique @map("provenance_key")
+  fetchedAt       DateTime         @map("fetched_at")
+  rawPayload      Json?            @map("raw_payload")
+  createdAt       DateTime         @default(now()) @map("created_at")
+
+  @@index([entityType, entityId])
+  @@index([sourceName, fetchedAt])
+  @@map("source_records")
+}
