@@ -5,7 +5,7 @@ import { NormalizedRoute } from "../types/import";
 import { logger } from "../../lib/logger";
 
 const WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php";
-const WIKIDATA_ENTITY_DATA_URL = "https://www.wikidata.org/wiki/Special:EntityData";
+const MAX_DESTINATION_TITLES_PER_AIRPORT = 180;
 
 type WikipediaSearchResponse = {
   query?: {
@@ -33,6 +33,7 @@ type WikipediaSectionHtmlResponse = {
 type WikipediaPagePropsResponse = {
   query?: {
     pages?: Array<{
+      title?: string;
       missing?: boolean;
       pageprops?: {
         wikibase_item?: string;
@@ -60,6 +61,10 @@ type WikidataEntityResponse = {
 };
 
 type WikidataEntity = NonNullable<WikidataEntityResponse["entities"]>[string];
+
+type WikidataBatchEntitiesResponse = {
+  entities?: Record<string, { claims?: WikidataEntity["claims"] }>;
+};
 
 type RawWikipediaRoute = {
   originCode: string;
@@ -99,7 +104,7 @@ async function fetchJson<T>(url: string): Promise<T> {
     } catch (error) {
       lastError = error;
       if (attempt < 3) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
       }
     }
   }
@@ -165,6 +170,19 @@ function extractClaimCode(entity: WikidataEntity | undefined, property: "P238" |
   return null;
 }
 
+function canonicalizeTitle(title: string): string {
+  return title.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function chunk<T>(items: T[], size: number): T[][] {
+  if (size <= 0) return [items];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export class WikipediaRoutesAdapter implements SourceAdapter<never, never, RawWikipediaRoute> {
   private readonly titleToCodeCache = new Map<
     string,
@@ -204,25 +222,20 @@ export class WikipediaRoutesAdapter implements SourceAdapter<never, never, RawWi
       }
 
       const sectionHtml = await this.fetchSectionHtml(sourceAirportPageTitle, section.index);
-      const destinationTitles = this.extractDestinationAirportTitles(sectionHtml);
+      const destinationTitles = this.extractDestinationAirportTitles(sectionHtml).slice(
+        0,
+        MAX_DESTINATION_TITLES_PER_AIRPORT
+      );
       if (destinationTitles.length === 0) {
         return [];
       }
 
+      const resolvedDestinations = await this.resolveAirportCodesByWikipediaTitles(destinationTitles);
       const routes: RawWikipediaRoute[] = [];
       const dedupe = new Set<string>();
 
       for (const destinationTitle of destinationTitles) {
-        let destination: { code: string; codeType: "IATA" | "ICAO"; resolvedTitle: string } | null = null;
-        try {
-          destination = await this.resolveAirportCodeByWikipediaTitle(destinationTitle);
-        } catch (error) {
-          logger.warn(
-            { error, destinationTitle },
-            "Wikipedia destination code resolution failed; skipping destination"
-          );
-          continue;
-        }
+        const destination = resolvedDestinations.get(destinationTitle) ?? null;
         if (!destination) continue;
         if (destination.code === originCode) continue;
 
@@ -246,6 +259,121 @@ export class WikipediaRoutesAdapter implements SourceAdapter<never, never, RawWi
       logger.warn({ error, scope: context.scope }, "Wikipedia route fetch failed; continuing without wikipedia routes");
       return [];
     }
+  }
+
+  private async resolveAirportCodesByWikipediaTitles(
+    titles: string[]
+  ): Promise<Map<string, { code: string; codeType: "IATA" | "ICAO"; resolvedTitle: string }>> {
+    const result = new Map<string, { code: string; codeType: "IATA" | "ICAO"; resolvedTitle: string }>();
+    const missingTitles: string[] = [];
+
+    for (const title of titles) {
+      if (this.titleToCodeCache.has(title)) {
+        const cached = this.titleToCodeCache.get(title);
+        if (cached) result.set(title, cached);
+        continue;
+      }
+      missingTitles.push(title);
+    }
+
+    if (missingTitles.length === 0) {
+      return result;
+    }
+
+    const titleToQid = await this.fetchWikibaseItemsForTitles(missingTitles);
+    const uniqueQids = [...new Set([...titleToQid.values()])];
+    const qidToCode = await this.fetchAirportCodesForQids(uniqueQids);
+
+    for (const title of missingTitles) {
+      const qid = titleToQid.get(canonicalizeTitle(title));
+      if (!qid) {
+        this.titleToCodeCache.set(title, null);
+        continue;
+      }
+
+      const code = qidToCode.get(qid) ?? null;
+      if (!code) {
+        this.titleToCodeCache.set(title, null);
+        continue;
+      }
+
+      const resolved = { ...code, resolvedTitle: title };
+      this.titleToCodeCache.set(title, resolved);
+      result.set(title, resolved);
+    }
+
+    return result;
+  }
+
+  private async fetchWikibaseItemsForTitles(titles: string[]): Promise<Map<string, string>> {
+    const output = new Map<string, string>();
+    const chunks = chunk(titles, 40);
+
+    for (const chunkTitles of chunks) {
+      const pagePropsUrl = buildQueryUrl(WIKIPEDIA_API_URL, {
+        action: "query",
+        prop: "pageprops",
+        titles: chunkTitles.join("|"),
+        format: "json",
+        formatversion: "2",
+        redirects: "1"
+      });
+
+      try {
+        const pagePropsJson = await fetchJson<WikipediaPagePropsResponse>(pagePropsUrl);
+        const pages = pagePropsJson.query?.pages ?? [];
+
+        for (const page of pages) {
+          const wikibaseItem = page.pageprops?.wikibase_item;
+          if (!wikibaseItem || page.missing) continue;
+          const canonical = canonicalizeTitle(page.title ?? "");
+          if (!canonical) continue;
+          output.set(canonical, wikibaseItem);
+        }
+      } catch (error) {
+        logger.warn({ error, chunkSize: chunkTitles.length }, "Failed to fetch Wikipedia pageprops batch");
+      }
+    }
+
+    return output;
+  }
+
+  private async fetchAirportCodesForQids(
+    qids: string[]
+  ): Promise<Map<string, { code: string; codeType: "IATA" | "ICAO" }>> {
+    const output = new Map<string, { code: string; codeType: "IATA" | "ICAO" }>();
+    const chunks = chunk(qids, 40);
+
+    for (const qidChunk of chunks) {
+      const entityUrl = buildQueryUrl("https://www.wikidata.org/w/api.php", {
+        action: "wbgetentities",
+        ids: qidChunk.join("|"),
+        props: "claims",
+        format: "json"
+      });
+
+      try {
+        const entityJson = await fetchJson<WikidataBatchEntitiesResponse>(entityUrl);
+        const entities = entityJson.entities ?? {};
+
+        for (const [qid, entity] of Object.entries(entities)) {
+          const iata = extractClaimCode(entity, "P238");
+          const icao = extractClaimCode(entity, "P239");
+          const resolved =
+            iata && iata.length === 3
+              ? { code: iata, codeType: "IATA" as const }
+              : icao && icao.length === 4
+                ? { code: icao, codeType: "ICAO" as const }
+                : null;
+
+          if (resolved) output.set(qid, resolved);
+        }
+      } catch (error) {
+        logger.warn({ error, chunkSize: qidChunk.length }, "Failed to fetch Wikidata entity batch");
+      }
+    }
+
+    return output;
   }
 
   normalizeRoute(raw: RawWikipediaRoute): NormalizedRoute | null {
@@ -360,45 +488,4 @@ export class WikipediaRoutesAdapter implements SourceAdapter<never, never, RawWi
     return [...titles];
   }
 
-  private async resolveAirportCodeByWikipediaTitle(
-    pageTitle: string
-  ): Promise<{ code: string; codeType: "IATA" | "ICAO"; resolvedTitle: string } | null> {
-    if (this.titleToCodeCache.has(pageTitle)) {
-      return this.titleToCodeCache.get(pageTitle) ?? null;
-    }
-
-    const pagePropsUrl = buildQueryUrl(WIKIPEDIA_API_URL, {
-      action: "query",
-      prop: "pageprops",
-      titles: pageTitle,
-      format: "json",
-      formatversion: "2",
-      redirects: "1"
-    });
-    const pagePropsJson = await fetchJson<WikipediaPagePropsResponse>(pagePropsUrl);
-    const page = pagePropsJson.query?.pages?.[0];
-
-    const wikibaseItem = page?.pageprops?.wikibase_item;
-    if (!wikibaseItem) {
-      this.titleToCodeCache.set(pageTitle, null);
-      return null;
-    }
-
-    const entityUrl = `${WIKIDATA_ENTITY_DATA_URL}/${wikibaseItem}.json`;
-    const entityJson = await fetchJson<WikidataEntityResponse>(entityUrl);
-    const entity = entityJson.entities?.[wikibaseItem];
-
-    const iata = extractClaimCode(entity, "P238");
-    const icao = extractClaimCode(entity, "P239");
-
-    const resolved =
-      iata && iata.length === 3
-        ? { code: iata, codeType: "IATA" as const, resolvedTitle: pageTitle }
-        : icao && icao.length === 4
-          ? { code: icao, codeType: "ICAO" as const, resolvedTitle: pageTitle }
-          : null;
-
-    this.titleToCodeCache.set(pageTitle, resolved);
-    return resolved;
-  }
 }

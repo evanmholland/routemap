@@ -20,6 +20,7 @@ Production-minded TypeScript backend for the Flight Routes app, with:
 - Route enrichment via **Wikipedia + Wikidata** for airport-scope syncs (`sync-airport`):
   - parses airport page "Airlines and destinations" sections from English Wikipedia.
   - resolves destination airport IATA/ICAO codes via Wikidata item claims.
+  - batches Wikipedia/Wikidata lookups and tolerates per-destination failures to keep partial route results.
 - Duration strategy:
   - use sourced duration when available.
   - if missing: compute distance by haversine and estimate block time.
@@ -101,6 +102,7 @@ npm run cli -- run "refresh routes for Texas"
 
 ### Realistic source caveats
 - OpenFlights route feed does not provide duration. Durations are marked `estimated` when computed.
+- Wikipedia route enrichment currently runs for airport scope jobs (`sync-airport`) to avoid broad crawl/rate-limit pressure.
 - No routes are fabricated. If no source route exists, no route is created.
 - If a source/API requires credentials, add adapter-specific env vars and implement auth logic inside that adapter.
 
